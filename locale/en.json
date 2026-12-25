@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Paper Reader",
+    "description": "Read real PDFs in the right pane: drag-select text to ask the current conversation's Agent to explain, translate, or answer follow-ups, and add four-color highlights, underlines, or notes. Generate local speed-reading notes, a Chinese AI outline, and AI-selected highlights. Papers, annotations, and Markdown/KaTeX notes stay in the local workspace with no database or cloud service. Use the Paper Reading preset for AI actions; scanned PDFs have no OCR, and dark mode color-inverts the PDF image layer."
+  }
+}

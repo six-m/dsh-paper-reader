@@ -77,13 +77,13 @@ export const ACTION_LABELS = Object.freeze({
   explain: '解释',
   translate: '翻译',
   ask: '追问',
-  overview: '速读',
+  overview: '生成速读',
   outline: '生成大纲',
   auto_highlight: 'AI高亮',
   link_summary: '链接总结',
 })
 
-export const OVERVIEW_NOTICE = '已请求速读，完成后会写入当前论文的《速读.md》'
+export const OVERVIEW_NOTICE = '已请求生成速读，完成后会写入当前论文的《速读.md》'
 
 export function successNotice(action) {
   if (action === 'overview') return OVERVIEW_NOTICE

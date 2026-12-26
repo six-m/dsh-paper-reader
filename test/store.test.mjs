@@ -283,6 +283,124 @@ test('《速读》is single-shot until its file is explicitly deleted', async ()
   assert.deepEqual((await readdir(p2.notesDir)).sort(), ['速读.md'])
 })
 
+test('PDF follow-up anchors feed discussion summaries and automatically highlight the original passage', async () => {
+  const cwd = await workspaceWithPaper()
+  assert.deepEqual(await store.listPdfQuestions(cwd, KEY), { key: KEY, total: 0, items: [] })
+  const first = await store.recordPdfQuestion(cwd, KEY, {
+    text: '  This is a sample paper sentence for reading tests.  ',
+    question: '  第一问：这句话的作用？ ',
+  })
+  const second = await store.recordPdfQuestion(cwd, KEY, {
+    text: 'Attention is all you need for this experiment.',
+    question: '为什么说 attention 足够？',
+    color: 'blue',
+  })
+  assert.match(first.id, /^[0-9a-f]{16}$/)
+  assert.equal(first.page, 1)
+  assert.equal(first.color, '#ffe16a')
+  assert.equal(second.page, 1)
+  assert.equal(second.color, '#b9dcff')
+  const listed = await store.listPdfQuestions(cwd, KEY)
+  assert.equal(listed.total, 2)
+  assert.deepEqual(listed.items.map(item => item.id), [second.id, first.id])
+  assert.equal(listed.items[0].question, '为什么说 attention 足够？')
+  assert.equal(listed.items[0].quote, 'Attention is all you need for this experiment.')
+
+  // Omitting anchors defaults to the latest PDF follow-up. Each call creates
+  // a brand-new note named by its concise title and queues source highlights.
+  const content1 = '# Attention 为何足够\n\n- 讨论结论：$\\mathrm{Attention}(Q,K,V)$ 可以聚合上下文。'
+  const saved1 = await store.saveDiscussionSummary(cwd, KEY, { title: 'Attention 为何足够', content: content1 })
+  assert.equal(saved1.note, 'Attention 为何足够.md')
+  assert.equal(saved1.title, 'Attention 为何足够')
+  assert.equal(saved1.createdNew, true)
+  assert.equal('mode' in saved1, false)
+  assert.equal('appended' in saved1, false)
+  assert.deepEqual(saved1.anchors.map(item => item.id), [second.id])
+  assert.equal(saved1.highlights.accepted.length, 1)
+  assert.equal(saved1.highlights.accepted[0].quote, second.quote)
+  assert.equal(saved1.highlights.accepted[0].color, '#b9dcff')
+  assert.equal(saved1.highlights.accepted[0].page, 1)
+  assert.equal(saved1.highlights.pending, 1)
+  assert.equal(saved1.highlights.alreadyHighlighted.length, 0)
+  assert.equal(saved1.omittedHighlightQuotes, 0)
+  let note = await store.readNote(cwd, KEY, 'Attention 为何足够.md')
+  assert.equal(note.title, 'Attention 为何足够')
+  assert.equal(note.content, content1)
+  let queue = await store.readAiHighlights(cwd, KEY)
+  assert.equal(queue.items.length, 1)
+  assert.equal(queue.items[0].status, undefined)
+  assert.match(queue.items[0].note, new RegExp(`PDF 追问原文（${second.id}）`))
+  await store.markAiHighlights(cwd, KEY, { ids: [saved1.highlights.accepted[0].id], status: 'applied' })
+  // A second summary creates another new note. The previous note is untouched;
+  // its already-applied source is reported as already highlighted, not duplicated.
+  const content2 = '# 缩放点积的作用\n\n- 第二轮补充。'
+  const saved2 = await store.saveDiscussionSummary(cwd, KEY, { title: '缩放点积的作用', content: content2 })
+  assert.equal(saved2.note, '缩放点积的作用.md')
+  assert.equal(saved2.title, '缩放点积的作用')
+  assert.equal(saved2.createdNew, true)
+  assert.equal(saved2.highlights.accepted.length, 0)
+  assert.equal(saved2.highlights.alreadyHighlighted.length, 1)
+  assert.equal(saved2.highlights.pending, 0)
+  assert.equal((await store.readNote(cwd, KEY, 'Attention 为何足够.md')).content, content1)
+  assert.equal((await store.readNote(cwd, KEY, '缩放点积的作用.md')).content, content2)
+  assert.deepEqual((await store.listNotes(cwd, KEY)).notes.map(item => item.note).sort(), ['Attention 为何足够.md', '缩放点积的作用.md'].sort())
+  assert.equal((await store.readAiHighlights(cwd, KEY)).items.length, 1)
+  // Explicit anchors allow an older PDF question from a user-chosen scope.
+  const content3 = '# 第一问句子的作用\n\n- 回到第一问的新总结。'
+  const saved3 = await store.saveDiscussionSummary(cwd, KEY, { title: '第一问句子的作用', content: content3, anchors: [first.id] })
+  assert.equal(saved3.note, '第一问句子的作用.md')
+  assert.equal(saved3.createdNew, true)
+  assert.deepEqual(saved3.anchors.map(item => item.id), [first.id])
+  assert.equal(saved3.highlights.accepted.length, 1)
+  assert.equal(saved3.highlights.accepted[0].quote, first.quote)
+  assert.equal(saved3.highlights.accepted[0].color, '#ffe16a')
+  assert.equal((await store.readNote(cwd, KEY, '第一问句子的作用.md')).content, content3)
+  assert.equal((await store.readNote(cwd, KEY, 'Attention 为何足够.md')).content, content1)
+  assert.equal((await store.readAiHighlights(cwd, KEY)).items.length, 2)
+  // Even reusing a title creates a separately suffixed new note rather than
+  // appending to or replacing the earlier summary.
+  const revisit = '# Attention 为何足够（第 2 次讨论）\n\n新的独立总结。'
+  const saved4 = await store.saveDiscussionSummary(cwd, KEY, { title: 'Attention 为何足够', content: revisit })
+  assert.equal(saved4.title, 'Attention 为何足够（2）')
+  assert.equal(saved4.note, 'Attention 为何足够（2）.md')
+  assert.equal(saved4.createdNew, true)
+  assert.equal((await store.readNote(cwd, KEY, 'Attention 为何足够.md')).content, content1)
+  assert.equal((await store.readNote(cwd, KEY, 'Attention 为何足够（2）.md')).content, revisit)
+  assert.equal((await store.listNotes(cwd, KEY)).notes.length, 4)
+  assert.equal((await store.readAiHighlights(cwd, KEY)).items.length, 2)
+  await assert.rejects(
+    store.saveDiscussionSummary(cwd, KEY, { title: '不能创建的笔记', content: '不应落盘', anchors: ['missing'] }),
+    error => error.status === 404 && error.code === 'QUESTION_ANCHOR_NOT_FOUND',
+  )
+  assert.equal((await store.listNotes(cwd, KEY)).notes.length, 4)
+  // Very short selections expand to their original sentence for searchable
+  // highlight geometry while the stored anchor stays verbatim.
+  const short = await store.recordPdfQuestion(cwd, KEY, { text: 'need', question: '这里的 need 怎么理解？' })
+  assert.equal(short.quote, 'need')
+  const expanded = await store.saveDiscussionSummary(cwd, KEY, { title: 'need 的语境与含义', content: '# need 的语境与含义\n\n补充。', anchors: [short.id] })
+  assert.equal(expanded.note, 'need 的语境与含义.md')
+  assert.equal(expanded.createdNew, true)
+  assert.equal(expanded.highlights.accepted.length, 1)
+  assert.ok([...expanded.highlights.accepted[0].quote].length >= 8)
+  assert.match(expanded.highlights.accepted[0].quote, /need/i)
+  assert.equal((await store.listNotes(cwd, KEY)).notes.length, 5)
+  // A workspace with no recorded PDF question still saves an explicitly
+  // requested new titled note but does not invent a highlight.
+  const cwd2 = await workspaceWithPaper()
+  await assert.rejects(store.saveDiscussionSummary(cwd2, KEY, { content: '没有标题不应落盘' }), error => error.status === 400 && error.code === 'INVALID_TITLE')
+  await assert.rejects(store.saveDiscussionSummary(cwd2, KEY, { title: '过长'.repeat(21), content: '标题过长不应落盘' }), /最多 40 个字符/)
+  const noAnchor = await store.saveDiscussionSummary(cwd2, KEY, { title: '独立讨论的结论', content: '# 独立讨论的结论\n\n没有 PDF 锚点。' })
+  assert.equal(noAnchor.note, '独立讨论的结论.md')
+  assert.equal(noAnchor.createdNew, true)
+  assert.deepEqual(noAnchor.anchors, [])
+  assert.equal(noAnchor.highlights.accepted.length, 0)
+  assert.match(noAnchor.highlights.message, /没有找到可高亮的 PDF 追问锚点/)
+  // Plain notes (even one literally named 讨论总结) get no magic highlight hook.
+  const ordinary = await store.saveNote(cwd2, KEY, { title: '讨论总结', content: '普通手写笔记' })
+  assert.equal('discussionHighlight' in ordinary, false)
+  assert.equal((await store.readAiHighlights(cwd2, KEY)).items.length, 0)
+})
+
 test('common notes are separate from paper notes and support CRUD/rename', async () => {
   const cwd = await workspaceWithPaper()
   const created = await store.saveCommonNote(cwd, { title: '跨论文综述', content: '第一篇\n\n第二篇' })

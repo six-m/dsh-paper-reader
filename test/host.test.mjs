@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import path from 'node:path'
 import test from 'node:test'
@@ -64,48 +65,76 @@ async function jsonResponse(response) {
   return { response, value, raw }
 }
 
-test('Host plugin apply registers only the prefix route via ctx.effect', () => {
-  assert.deepEqual(inject, ['webServer', 'sessions', 'workingDirectory', 'sessionController'])
+test('Host plugin apply registers the prefix route and the bundled 总结 skill via ctx.effect', () => {
+  assert.deepEqual(inject, ['webServer', 'sessions', 'workingDirectory', 'sessionController', 'skills'])
   const effectCalls = []
   const routes = []
+  const skills = []
   const ctx = {
     effect(fn, label) { effectCalls.push(label); return fn() },
     webServer: { register(route) { routes.push(route); return () => {} } },
+    skills: { register(skill) { skills.push(skill); return () => {} } },
   }
   apply(ctx)
-  assert.equal(effectCalls.length, 1)
+  assert.equal(effectCalls.length, 2)
+  assert.ok(effectCalls.includes('paper-reader.skill:summarize'))
   assert.equal(routes.length, 1)
   assert.equal(routes[0].kind, 'prefix')
   assert.equal(routes[0].path, '/paper-reader/api')
   assert.equal(typeof routes[0].handler, 'function')
+  assert.equal(skills.length, 1)
+  assert.equal(skills[0].name, 'summarize')
+  assert.match(skills[0].description, /总结.*讨论.*新的本文笔记.*高亮/)
+  assert.deepEqual(skills[0].invocation, { modelInvocable: true, userInvocable: true })
+  assert.match(skills[0].content, /没有提供任何范围[\s\S]*最近一次 PDF 追问/)
+  assert.match(skills[0].content, /paper_discussion_list/)
+  assert.match(skills[0].content, /paper_save_discussion_summary/)
+  assert.match(skills[0].content, /不要[^\n]*同一锚点原文调用 `paper_mark_highlights`/)
+  assert.match(skills[0].content, /每一次总结都必须生成一篇新笔记/)
+  assert.match(skills[0].content, /title: "<简短清晰的新笔记标题>"/)
+  assert.match(skills[0].content, /不会追加或覆盖任何旧笔记/)
 })
 
-test('actionPrompt covers all seven actions with the required delivery contracts', () => {
+test('right-pane user messages stay compact; the preset system prompt owns delivery contracts', async () => {
   const base = { key: KEY, title: 'A Paper', text: 'selected original', page: 3 }
   const explain = buildActionPrompt({ ...base, action: 'explain' })
-  assert.match(explain, /^【来自 DSH 右栏 PDF 工具的用户动作】/)
-  assert.match(explain, /<<<\nselected original\n>>>/)
-  assert.match(explain, /所在页：p\.3/)
-  assert.match(explain, /\[p\.N\]/)
-  assert.match(buildActionPrompt({ ...base, action: 'translate' }), /自然、准确的中文/)
-  assert.match(buildActionPrompt({ ...base, action: 'ask', question: '为什么？' }), /用户追问：为什么？/)
+  assert.match(explain, /^【PDF 右栏】请解释论文《A Paper》（paper key：Sample Paper Title）中这段原文（p\.3）：\nselected original$/)
+  const translate = buildActionPrompt({ ...base, action: 'translate' })
+  assert.match(translate, /翻译成中文.*\nselected original$/s)
+  const ask = buildActionPrompt({ ...base, action: 'ask', question: '为什么？' })
+  assert.match(ask, /^【PDF 右栏】用户就论文《A Paper》.*发起追问：\nselected original\n问题：为什么？$/)
   const overview = buildActionPrompt({ key: KEY, title: 'A Paper', action: 'overview' })
+  const outline = buildActionPrompt({ key: KEY, title: 'A Paper', action: 'outline' })
+  const marks = buildActionPrompt({ key: KEY, title: 'A Paper', action: 'auto_highlight' })
+  const link = buildActionPrompt({ key: KEY, title: 'A Paper', action: 'link_summary', url: 'https://example.com/a' })
+  assert.equal(overview, '【PDF 右栏】请为论文《A Paper》（paper key：Sample Paper Title）生成速读笔记。')
+  assert.equal(outline, '【PDF 右栏】请为论文《A Paper》（paper key：Sample Paper Title）生成 AI 大纲。')
+  assert.match(marks, /AI 高亮。/)
+  assert.match(link, /https:\/\/example\.com\/a/)
+  // Long per-action checklists no longer ride every user message or accumulate in history.
+  for (const prompt of [explain, translate, ask, overview, outline, marks, link]) {
+    assert.ok(prompt.startsWith('【PDF 右栏】'))
+    assert.ok(!prompt.includes('请按以下要求完成'))
+    assert.ok(!prompt.includes('paper_'))
+    assert.ok(!prompt.includes('[p.N]'))
+  }
+  for (const prompt of [overview, outline, marks]) assert.ok(prompt.length < 100, `action message should stay compact: ${prompt.length}`)
+  // The detailed delivery rules live once in the preset's system prompt/persona.
+  const patch = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   for (const required of [
     '3 行总结（恰好 3 条）', '完整摘要（问题、方法/创新、实验结论、局限）', '关键词表（Markdown 术语｜解释）', '推荐追问（3–4 个）',
-    'paper_note_list', 'title:"速读"', 'mode:"replace"', 'notes/' + KEY + '/速读.md', '速读.md',
-    '不得在主对话输出', '不得粘贴', '不能谎称已写入', 'paper_note_save',
-    '尚无名为“速读”的笔记', '立即停止', '直接删除', '只允许创建一次', '绝不覆盖',
-  ]) assert.ok(overview.includes(required), `overview prompt missing ${required}`)
-  assert.match(overview, /paper_read/)
-  const outline = buildActionPrompt({ key: KEY, title: 'A Paper', action: 'outline' })
-  for (const required of ['paper_set_outline', '8–15 条', '1-based', '不能只看书签', 'ai-outline.json', 'OUTLINE_EXISTS', '只在尚无 AI 大纲时', '只在成功写入时调用一次', '“删除”']) assert.ok(outline.includes(required), `outline missing ${required}`)
-  const marks = buildActionPrompt({ key: KEY, title: 'A Paper', action: 'auto_highlight' })
-  for (const required of ['paper_mark_highlights', '4–7', '20–160', 'rejected', '不要谎称成功']) assert.ok(marks.includes(required), `auto_highlight missing ${required}`)
-  const link = buildActionPrompt({ key: KEY, title: 'A Paper', action: 'link_summary', url: 'https://example.com/a' })
-  for (const required of ['web_fetch', '3–5 条要点', 'https://example.com/a', '如实说明失败']) assert.ok(link.includes(required), `link_summary missing ${required}`)
-  for (const prompt of [explain, overview, outline, marks, link]) assert.match(prompt, /没有 `paper_\*` 工具/)
+    'paper_note_list', 'title:"速读"', 'mode:"replace"', 'notes/<paper-key>/速读.md', 'paper_note_save',
+    '当前没有名为“速读”的笔记', '立即停止', '直接删除', '只允许创建一次', '绝不覆盖', '不能谎称写入',
+    'paper_set_outline', '8–15 条', '1-based', '不能只看书签', 'ai-outline.json', 'OUTLINE_EXISTS',
+    '只在当前尚无 AI 大纲时', '只成功调用一次', '不要在大纲内容或主对话重复展开全部条目',
+    'paper_mark_highlights', '4–7', '20–160', 'rejected', '不谎称成功', 'web_fetch', '3–5 个要点',
+    'tool-skill', 'paper_discussion_list', 'paper_save_discussion_summary', 'summarize', '/总结',
+    '每次总结都是新笔记',
+  ]) assert.ok(patch.includes(required), `preset system prompt missing ${required}`)
+  assert.match(patch, /name: '@deepseek-ai\/dsh-tool-skill'/)
   assert.throws(() => buildActionPrompt({ ...base, action: 'unknown' }), /不支持/)
   assert.throws(() => buildActionPrompt({ ...base, action: 'explain', page: -1 }), /正整数/)
+  assert.throws(() => buildActionPrompt({ key: KEY, action: 'ask', text: 'x' }), /需要 question/)
 })
 
 test('Host HTTP API: workspace-bound reads, PDF bytes, annotations and error envelope', async (t) => {
@@ -233,10 +262,7 @@ test('Host HTTP API: /action queues into the real Agent with trusted sessionId',
   assert.equal(request.clientTimeZone, 'Asia/Shanghai')
   assert.equal(request.content.length, 1)
   assert.equal(request.content[0].type, 'text')
-  assert.match(request.content[0].text, /^【来自 DSH 右栏 PDF 工具的用户动作】/)
-  assert.ok(request.content[0].text.includes(`论文 key：${KEY}`))
-  assert.ok(request.content[0].text.includes('动作：overview'))
-  assert.ok(request.content[0].text.includes('notes/' + KEY + '/速读.md'))
+  assert.equal(request.content[0].text, `【PDF 右栏】请为论文《${KEY}》生成速读笔记。`)
   assert.ok(signal instanceof AbortSignal)
   // Single-shot overview gate: an existing note titled/named 速读 blocks a new
   // model request until the user removes the file outside the plugin.
@@ -260,12 +286,13 @@ test('Host HTTP API: /action queues into the real Agent with trusted sessionId',
   const outlineAgain = await fetch(`${h.base}/action`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'trusted-session', paper: KEY, action: 'outline' }) })
   assert.equal(outlineAgain.status, 200)
   assert.equal((await outlineAgain.json()).accepted, true)
-  assert.ok(h.calls.at(-1).request.content[0].text.includes('动作：outline'))
+  assert.equal(h.calls.at(-1).request.content[0].text, `【PDF 右栏】请为论文《${KEY}》生成 AI 大纲。`)
   const removeAgain = await (await fetch(`${h.base}/outline?sessionId=trusted-session&paper=${encodeURIComponent(KEY)}`, { method: 'DELETE' })).json()
   assert.equal(removeAgain.deleted, false)
   const before = h.calls.length
   for (const [body, pattern] of [
-    [{ sessionId: 'trusted-session', paper: KEY, action: 'ask' }, /ask 需要 question/],
+    [{ sessionId: 'trusted-session', paper: KEY, action: 'ask' }, /ask 需要选中原文 text/],
+    [{ sessionId: 'trusted-session', paper: KEY, action: 'ask', text: 'selected original' }, /ask 需要 question/],
     [{ sessionId: 'trusted-session', paper: KEY, action: 'explain' }, /需要选中原文/],
     [{ sessionId: 'trusted-session', paper: KEY, action: 'link_summary', url: 'javascript:alert(1)' }, /HTTP\(S\)/],
     [{ sessionId: 'trusted-session', paper: KEY, action: 'wat' }, /不支持的 action/],
@@ -279,7 +306,20 @@ test('Host HTTP API: /action queues into the real Agent with trusted sessionId',
   assert.equal(h.calls.length, before)
   const link = await fetch(`${h.base}/action`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'trusted-session', paper: KEY, action: 'link_summary', url: 'https://example.com/paper' }) })
   assert.equal(link.status, 200)
-  assert.match(h.calls.at(-1).request.content[0].text, /链接：https:\/\/example.com\/paper/)
+  assert.match(h.calls.at(-1).request.content[0].text, /请读取并总结链接 https:\/\/example\.com\/paper\n并说明它与论文/)
+  // A successful PDF follow-up records the starting anchor for the 总结 skill.
+  const askQuote = 'This is a sample paper sentence for reading tests.'
+  const asked = await fetch(`${h.base}/action`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'trusted-session', paper: KEY, action: 'ask', text: askQuote, question: '为什么这句重要？\n请具体解释。' }) })
+  assert.equal(asked.status, 200)
+  const askedBody = await asked.json()
+  assert.equal(askedBody.accepted, true)
+  assert.match(askedBody.questionId, /^[0-9a-f]{16}$/)
+  assert.equal(h.calls.at(-1).request.content[0].text, `【PDF 右栏】用户就论文《${KEY}》中的这段原文发起追问：\n${askQuote}\n问题：为什么这句重要？\n请具体解释。`)
+  const recorded = await store.listPdfQuestions(h.cwd, KEY)
+  assert.equal(recorded.total, 1)
+  assert.equal(recorded.items[0].id, askedBody.questionId)
+  assert.equal(recorded.items[0].page, 1)
+  assert.equal(recorded.items[0].quote, askQuote)
   // Agent resolution failure is translated to JSON error; nothing is sent.
   h.setResolveError({ error: { code: 'session/not-found', message: 'gone' } })
   const gone = await fetch(`${h.base}/action`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'trusted-session', paper: KEY, action: 'outline' }) })
@@ -287,8 +327,12 @@ test('Host HTTP API: /action queues into the real Agent with trusted sessionId',
   assert.match((await gone.json()).error, /gone/)
   h.setResolveError(null)
   h.setRejectPrompt(Object.assign(new Error('timeout'), { name: 'TimeoutError' }))
-  const timeout = await fetch(`${h.base}/action`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'trusted-session', paper: KEY, action: 'auto_highlight' }) })
+  const timeout = await fetch(`${h.base}/action`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'trusted-session', paper: KEY, action: 'ask', text: 'A second line with attention and encoder terms.', question: '这次没有被接受' }) })
   assert.equal(timeout.status, 504)
+  // The failed enqueue is rolled back: it never becomes the "latest" anchor.
+  const afterTimeout = await store.listPdfQuestions(h.cwd, KEY)
+  assert.equal(afterTimeout.total, 1)
+  assert.equal(afterTimeout.items[0].id, askedBody.questionId)
 })
 
 test('Host HTTP API enforces body limits and rejects non-JSON/malformed requests', async (t) => {

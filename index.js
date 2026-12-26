@@ -15,11 +15,13 @@ import {
   findPaperKey, ingestPaper, isOverviewNote, listCommonNotes, listNotes, listPapers,
   markAiHighlights, pagePreview, paperFilePath, paperInfo, readAiHighlights,
   readAiOutline, readAnnotationsRaw, readCommonNote, readNote, readPages,
+  recordPdfQuestion, removePdfQuestion,
   renameCommonNote, renameNote, saveAiOutline, saveAnnotationsText, saveCommonNote,
   saveNote, searchPaper, workspacePaths,
-} from './src/host/paper-store-v3.js?v=0.1.0-single-shot'
+} from './src/host/paper-store-v3.js?v=0.1.1-summarize-new-notes'
+import { SUMMARY_SKILL_CONTENT, SUMMARY_SKILL_DESCRIPTION, SUMMARY_SKILL_NAME } from './src/host/summary-skill.js'
 
-export const inject = ['webServer', 'sessions', 'workingDirectory', 'sessionController']
+export const inject = ['webServer', 'sessions', 'workingDirectory', 'sessionController', 'skills']
 
 export const API_PREFIX = '/paper-reader/api'
 export const ACTIONS = Object.freeze(['explain', 'translate', 'ask', 'overview', 'outline', 'auto_highlight', 'link_summary'])
@@ -112,99 +114,48 @@ function clip(value, max) {
 }
 
 /**
- * Compose the instruction delivered to the current session's real Agent.
- * This function never answers a paper question itself; it only frames the
- * user's right-pane intent plus the deliverable constraints.
+ * Compose the short user message delivered to the current session's real
+ * Agent. Detailed contracts live once in the Paper Reading preset's system
+ * prompt/tools; repeating them on every click only inflated conversation
+ * history. This function never answers a paper question itself.
  */
 export function buildActionPrompt(input = {}) {
   const { action } = input
   if (!ACTIONS.includes(action)) throw new PaperReaderError(`不支持的右侧动作：${String(action)}`, 400, 'INVALID_ACTION')
   const key = String(input.key ?? input.paper ?? '')
-  const title = String(input.title ?? input.key ?? '')
-  const lines = [
-    '【来自 DSH 右栏 PDF 工具的用户动作】',
-    `论文：${title}`,
-    `论文 key：${key}`,
-    `动作：${action}`,
-  ]
+  const title = String(input.title ?? input.key ?? '').replace(/\s+/g, ' ').trim()
+  const ref = title && title !== key ? `《${title}》（paper key：${key}）` : `《${key}》`
+  let pageSuffix = ''
   if (input.page !== undefined && input.page !== null && input.page !== '') {
     const page = Math.round(Number(input.page))
-    if (Number.isFinite(page) && page >= 1) lines.push(`所在页：p.${page}`)
-    else throw new PaperReaderError('page 必须是正整数', 400, 'INVALID_PAGE')
+    if (!Number.isFinite(page) || page < 1) throw new PaperReaderError('page 必须是正整数', 400, 'INVALID_PAGE')
+    pageSuffix = `（p.${page}）`
   }
-  if (input.text !== undefined && input.text !== null && String(input.text).trim() !== '') {
-    lines.push('选中原文：', '<<<', clip(input.text, 24000), '>>>')
-  }
-  if (input.question !== undefined && input.question !== null && String(input.question).trim() !== '') {
-    lines.push(`用户追问：${clip(input.question, 8000)}`)
-  }
-  if (input.url !== undefined && input.url !== null && String(input.url).trim() !== '') {
-    lines.push(`链接：${input.url}`)
-  }
-  lines.push('', '请按以下要求完成：')
-
+  const text = input.text !== undefined && input.text !== null && String(input.text).trim() !== ''
+    ? clip(input.text, 12000) : ''
+  const question = input.question !== undefined && input.question !== null && String(input.question).trim() !== ''
+    ? clip(input.question, 4000) : ''
   if (action === 'explain') {
-    lines.push(
-      `- 基于选中原文及论文语境解释，优先使用 \`paper_info\` / \`paper_read\` 取证（本论文 key：${key}）。`,
-      '- 解释概念、符号、推理步骤与作用；不要脱离原文泛泛而谈，不要编造论文未写的事实。',
-      '- 事实性陈述标注原文页码，统一使用 [p.N] 格式（例如 [p.3]）。',
-    )
-  } else if (action === 'translate') {
-    lines.push(
-      '- 将选中原文翻译为自然、准确的中文，保留必要英文术语、数学符号和公式含义。',
-      '- 必要时可参考原文上下文，但不要擅自扩写；如涉及事实性补充请标页码 [p.N]。',
-    )
-  } else if (action === 'ask') {
-    lines.push(
-      '- 结合选中原文、用户追问及论文语境作答；需要时用 `paper_read` 查阅相关页。',
-      '- 先直接回答问题，再交代依据；事实性陈述标注页码 [p.N]。缺少依据时明确说明。',
-    )
-  } else if (action === 'overview') {
-    lines.push(
-      `- 这是“速读”。先用 \`paper_info\`（paper: ${JSON.stringify(key)}）查看结构，再用 \`paper_read\` 分批阅读摘要、引言、方法、实验、结论等足够正文；不要只凭标题或摘要臆测。`,
-      '- 概览正文必须完整包含以下四部分（标题保持清晰）：',
-      '  1. 「3 行总结（恰好 3 条）」：恰好三条，高度浓缩问题、方法、结果。',
-      '  2. 「完整摘要（问题、方法/创新、实验结论、局限）」：四方面都要有，实验结论与局限不得省略。',
-      '  3. 「关键词表（Markdown 术语｜解释）」：Markdown 表格，列出关键术语及简明中文解释。',
-      '  4. 「推荐追问（3–4 个）」：给出 3–4 个值得继续追问的问题。',
-      '- 所有事实性陈述尽量标注原文页码 [p.N]（1-based 原文页）；没有文本依据时明确说未抽取到。',
-      '- 交付落盘规则（必须遵守）：完整速读概览只允许写入当前论文的笔记，不得在主对话输出。',
-      `- 先调用 \`paper_note_list\`（paper: ${JSON.stringify(key)}）确认当前论文的笔记列表。右栏只允许在尚无名为“速读”的笔记（title 为“速读”或文件为 \`速读.md\`）时发起这个动作；正常情况下列表应没有《速读》。`,
-      `- 若发现已经存在《速读》：立即停止，绝不覆盖、追加或改名旧笔记，不要调用保存；只告知用户“已存在《速读》，请直接删除 notes/${key}/速读.md 后重新点击速读”。`,
-      `- 若没有：调用 \`paper_note_save({paper:${JSON.stringify(key)},title:"速读",mode:"replace",content:完整概览})\` 新建；结果必须正好是 notes/${key}/速读.md，frontmatter 的 title 为“速读”。`,
-      '- 速读笔记只允许创建一次；只创建这一条，不得 append、不得追加重复段、不得生成第二条、不得覆盖已存在的速读。',
-      '- 只有工具成功写入后，才可在主对话回复一句简短提示，例如：“已将速读概览写入当前论文的《速读.md》，请在右栏点击‘笔记’，打开《速读.md》读取。”',
-      '- 不得粘贴或展开概览正文，不要重复/改写概览，不要再问“是否保存”。若工具失败，只如实说明错误，不能谎称已写入。',
-      '- 用户会在右栏“笔记”列表读取 Markdown/KaTeX，因此写入内容使用规范 Markdown 与 LaTeX（$...$ / $$...$$）。',
-    )
-  } else if (action === 'outline') {
-    lines.push(
-      `- 先调用 \`paper_info\`（paper: ${JSON.stringify(key)}）读取原始目录、页数与结构，再按需用 \`paper_read\` 阅读必要正文；不能只看书签或标题。`,
-      '- 输出 8–15 条中文结构化大纲，覆盖论文主要章节与关键方法/实验；不要照抄英文书签。',
-      '- 右栏只在尚无 AI 大纲时允许发起生成；每个大纲只生成一次。若工具报告已存在大纲（OUTLINE_EXISTS），立即停止并请用户在右栏“AI大纲”面板点击“删除”后再重试，绝不覆盖或绕过。',
-      `- 必须调用 \`paper_set_outline\`（paper: ${JSON.stringify(key)}, items:[{title,page,depth?}]）把大纲写入 ai-outline.json；page 是 1-based 原文页码，不要写 0-based 索引。`,
-      '- 只在成功写入时调用一次，不要重复提交覆盖；之后不要再调用 `paper_set_outline`。',
-      '- 工具成功后，在主对话回复与写入内容一致的 Markdown 大纲；若写入失败要如实说明，不能声称已生成。',
-    )
-  } else if (action === 'auto_highlight') {
-    lines.push(
-      `- 先用 \`paper_info\` / \`paper_read\` 阅读论文（paper: ${JSON.stringify(key)}），挑出 4–7 个最值得关注的原句。`,
-      '- 每条必须是原文中同一句的连续片段，长度 20–160 字符；不得改写、拼接、翻译或用省略号代替原文。',
-      `- 调用 \`paper_mark_highlights\`（paper: ${JSON.stringify(key)}, highlights:[{quote,color?}]）提交；颜色可选 yellow/green/pink/blue 或 #rrggbb，按语义合理搭配。`,
-      '- 查看返回的 accepted/rejected；rejected 的句子按原因改短或重新选取原文后重试，不要谎称成功。',
-      '- 提交后简短说明已入队的高亮数量与位置；实际彩色批注由右栏轮询创建，不要声称你直接画在了 PDF 上。',
-    )
-  } else if (action === 'link_summary') {
-    lines.push(
-      '- 使用 `web_fetch` 读取给定 URL 的实际内容，不要凭空猜测网页内容。',
-      '- 给出 3–5 条要点，并说明该链接与本论文主题/内容的关系。',
-      '- 若抓取或读取失败，如实说明失败原因，不要编造摘要。',
-    )
+    if (!text) throw new PaperReaderError('explain 需要选中原文 text')
+    return `【PDF 右栏】请解释论文${ref}中这段原文${pageSuffix}：\n${text}`
   }
-  lines.push(
-    '- 如果当前会话没有 `paper_*` 工具：只依据上方选中的原文回答，或提示用户切换/新建使用“论文精读”预设的会话；不要伪造工具调用成功。',
-  )
-  return lines.join('\n')
+  if (action === 'translate') {
+    if (!text) throw new PaperReaderError('translate 需要选中原文 text')
+    return `【PDF 右栏】请把论文${ref}中这段原文${pageSuffix}翻译成中文：\n${text}`
+  }
+  if (action === 'ask') {
+    if (!text) throw new PaperReaderError('ask 需要选中原文 text')
+    if (!question) throw new PaperReaderError('ask 需要 question')
+    return `【PDF 右栏】用户就论文${ref}中的这段原文${pageSuffix}发起追问：\n${text}\n问题：${question}`
+  }
+  if (action === 'overview') return `【PDF 右栏】请为论文${ref}生成速读笔记。`
+  if (action === 'outline') return `【PDF 右栏】请为论文${ref}生成 AI 大纲。`
+  if (action === 'auto_highlight') return `【PDF 右栏】请为论文${ref}挑选值得关注的原文并添加 AI 高亮。`
+  if (action === 'link_summary') {
+    if (!input.url) throw new PaperReaderError('link_summary 需要 url')
+    return `【PDF 右栏】请读取并总结链接 ${input.url}\n并说明它与论文${ref}的关系。`
+  }
+  throw new PaperReaderError(`不支持的右侧动作：${String(action)}`, 400, 'INVALID_ACTION')
 }
 
 export const actionPrompt = buildActionPrompt
@@ -230,8 +181,9 @@ function actionInputFromBody(body) {
   if (action === 'explain' || action === 'translate') {
     if (!input.text || !input.text.trim()) throw new PaperReaderError(`${action} 需要选中原文 text`)
   }
-  if (action === 'ask' && (!input.question || !input.question.trim())) {
-    throw new PaperReaderError('ask 需要 question')
+  if (action === 'ask') {
+    if (!input.text || !input.text.trim()) throw new PaperReaderError('ask 需要选中原文 text')
+    if (!input.question || !input.question.trim()) throw new PaperReaderError('ask 需要 question')
   }
   if (action === 'link_summary') input.url = httpUrl(body.url)
   return input
@@ -293,6 +245,15 @@ export function createPaperReaderHost(ctx) {
       const status = code === 'session/not-found' ? 404 : 409
       throw new PaperReaderError(`无法定位当前会话 Agent：${resolved?.error?.message || '会话不可用'}`, status, 'AGENT_UNAVAILABLE')
     }
+    let questionAnchor = null
+    if (input.action === 'ask') {
+      questionAnchor = await recordPdfQuestion(cwd, key, { text: input.text, question: input.question })
+    }
+    const rollbackQuestion = async () => {
+      if (!questionAnchor) return
+      await removePdfQuestion(cwd, key, questionAnchor.id).catch(() => {})
+      questionAnchor = null
+    }
     let result
     try {
       result = await ctx.sessionController.prompt({
@@ -303,15 +264,20 @@ export function createPaperReaderHost(ctx) {
         clientTimeZone: 'Asia/Shanghai',
       }, AbortSignal.timeout(15000))
     } catch (error) {
+      await rollbackQuestion()
       if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
         throw new PaperReaderError('提交到主对话超时，请稍后重试', 504, 'ACTION_TIMEOUT')
       }
       throw new PaperReaderError(`提交到主对话失败：${error?.message || String(error)}`, 502, 'ACTION_FAILED')
     }
     if (!result || result.accepted !== true) {
+      await rollbackQuestion()
       throw new PaperReaderError('主对话未接受本次动作', 502, 'ACTION_NOT_ACCEPTED')
     }
-    return { accepted: true, ok: true, action: input.action, paper: key }
+    return {
+      accepted: true, ok: true, action: input.action, paper: key,
+      ...(questionAnchor ? { questionId: questionAnchor.id } : {}),
+    }
   }
 
   async function route(req, res) {
@@ -467,4 +433,12 @@ export function apply(ctx) {
     path: API_PREFIX,
     handler: host.handler,
   }))
+  ctx.effect(() => ctx.skills.register({
+    name: SUMMARY_SKILL_NAME,
+    description: SUMMARY_SKILL_DESCRIPTION,
+    whenToUse: '用户输入 /summarize 或 /总结，或要求把最近一次 PDF 追问至今（或指定范围）的讨论总结为一篇新的本文笔记时。',
+    content: SUMMARY_SKILL_CONTENT,
+    source: 'bundled',
+    invocation: { modelInvocable: true, userInvocable: true },
+  }), 'paper-reader.skill:summarize')
 }

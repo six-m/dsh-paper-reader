@@ -6,13 +6,14 @@ import * as store from '../src/host/paper-store-v3.js'
 import { buildPaperTools, inject, apply } from '../paper-tools.js'
 import { makePdf, putPdf, tempWorkspace } from './helpers.mjs'
 
-test('paper tools expose the documented 16 schemas and inject services', () => {
+test('paper tools expose the documented 18 schemas and inject services', () => {
   assert.deepEqual(inject, ['tools', 'workingDirectory'])
   const tools = buildPaperTools()
-  assert.equal(tools.length, 16)
+  assert.equal(tools.length, 18)
   assert.deepEqual(tools.map(tool => tool.name), [
     'paper_list', 'paper_ingest', 'paper_info', 'paper_read', 'paper_search',
     'paper_get_annotations', 'paper_mark_highlights', 'paper_set_outline',
+    'paper_discussion_list', 'paper_save_discussion_summary',
     'paper_note_list', 'paper_note_read', 'paper_note_save', 'paper_note_rename',
     'common_note_list', 'common_note_read', 'common_note_save', 'common_note_rename',
   ])
@@ -31,9 +32,13 @@ test('paper tools expose the documented 16 schemas and inject services', () => {
   const marks = tools.find(tool => tool.name === 'paper_mark_highlights')
   assert.equal(marks.parameters.properties.highlights.type, 'array')
   assert.equal(marks.parameters.properties.highlights.items.required[0], 'quote')
+  const summary = tools.find(tool => tool.name === 'paper_save_discussion_summary')
+  assert.deepEqual(summary.parameters.required, ['paper', 'title', 'content'])
+  assert.equal('mode' in summary.parameters.properties, false)
+  assert.match(summary.description, /每次调用.*新建.*新笔记/)
 })
 
-test('all 16 agent tools execute against one local workspace', async () => {
+test('all 18 agent tools execute against one local workspace', async () => {
   const cwd = await tempWorkspace('paper-reader-tools-')
   const external = await tempWorkspace('paper-reader-tools-src-')
   const pdf = makePdf({
@@ -56,8 +61,8 @@ test('all 16 agent tools execute against one local workspace', async () => {
     workingDirectory: { ensure: async (agent, signal) => { assert.deepEqual(agent, { id: 'agent' }); return cwd } },
     effect(fn, label) { effects.push(label); return fn() },
   })
-  assert.equal(effects.length, 16)
-  assert.equal(registered.size, 16)
+  assert.equal(effects.length, 18)
+  assert.equal(registered.size, 18)
   const signal = new AbortController().signal
   const exec = { agent: { id: 'agent' }, signal }
   const call = (name, args = {}) => registered.get(name).execute(args, exec)
@@ -151,6 +156,31 @@ test('all 16 agent tools execute against one local workspace', async () => {
   const renamed = await call('paper_note_rename', { paper: 'Tool Paper', note: '方法笔记.md', new_title: '方法复盘' })
   assert.equal(renamed.note, '方法复盘.md')
   assert.equal((await call('paper_note_read', { paper: 'Tool Paper', note: '方法复盘.md' })).title, '方法复盘')
+
+  // Follow-up anchor → discussion summary note → automatic source highlight.
+  const followupQuote = 'This second sentence is useful for checking phrase search across the paper.'
+  const anchor = await store.recordPdfQuestion(cwd, 'Tool Paper', { text: followupQuote, question: '这句话和检索验证有什么关系？' })
+  const anchors = await call('paper_discussion_list', { paper: 'Tool Paper' })
+  assert.equal(anchors.total, 1)
+  assert.equal(anchors.items[0].id, anchor.id)
+  assert.equal(anchors.items[0].page, 1)
+  const summary = await call('paper_save_discussion_summary', {
+    paper: 'Tool Paper',
+    title: '检索验证中的追问',
+    content: '# 检索验证中的追问\n\n- 用户追问：' + anchors.items[0].question + '\n- 讨论结论：用原文第二句检验短语检索。',
+    anchors: [anchor.id],
+  })
+  assert.equal(summary.note, '检索验证中的追问.md')
+  assert.equal(summary.title, '检索验证中的追问')
+  assert.equal(summary.createdNew, true)
+  assert.deepEqual(summary.anchors.map(item => item.id), [anchor.id])
+  assert.equal(summary.highlights.accepted.length, 1)
+  assert.equal(summary.highlights.accepted[0].quote, followupQuote)
+  assert.equal(summary.highlights.accepted[0].color, '#ffe16a')
+  assert.equal(summary.highlights.accepted[0].page, 1)
+  assert.match((await call('paper_note_read', { paper: 'Tool Paper', note: '检索验证中的追问.md' })).content, /讨论结论：用原文第二句检验短语检索/)
+  const queued = await store.readAiHighlights(cwd, 'Tool Paper')
+  assert.ok(queued.items.some(item => item.quote === followupQuote && item.status === undefined))
 
   assert.equal((await call('common_note_list')).notes.length, 0)
   const common = await call('common_note_save', { title: '跨论文综述', content: '第一篇与第二篇的共同点。' })

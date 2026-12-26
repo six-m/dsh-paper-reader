@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-paper-reader",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Local-first paper reading workbench for DeepSeek Harness: real PDF viewer, AI reading helpers, annotations and Markdown/KaTeX notes.",
@@ -21,12 +21,14 @@
     "./client": "./lib/client.js",
     "./tools": "./paper-tools.js",
     "./paper-tools": "./paper-tools.js",
+    "./paper-tools-v3": "./paper-tools-v3.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
     "paper-tools.js",
+    "paper-tools-v3.js",
     "lib",
     "src",
     "scripts",

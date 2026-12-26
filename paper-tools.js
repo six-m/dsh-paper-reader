@@ -1,5 +1,5 @@
 /**
- * Paper tools: the 16 model-facing operations available only inside the
+ * Paper tools: the 18 model-facing operations available only inside the
  * “论文精读” Agent preset. Every tool delegates to paper-store-v3.js and uses
  * the cwd DSH resolves for the executing Agent — never a model-supplied path
  * as the workspace root.
@@ -7,9 +7,9 @@
 
 import {
   addAiHighlights, annotationsForAgent, ingestPaper, listCommonNotes, listNotes, listPapers,
-  paperInfo, readCommonNote, readNote, readPages, renameCommonNote, renameNote, saveAiOutline,
-  saveCommonNote, saveNote, searchPaper,
-} from './src/host/paper-store-v3.js?v=0.1.0-single-shot'
+  listPdfQuestions, paperInfo, readCommonNote, readNote, readPages, renameCommonNote, renameNote,
+  saveAiOutline, saveCommonNote, saveDiscussionSummary, saveNote, searchPaper,
+} from './src/host/paper-store-v3.js?v=0.1.1-summarize-new-notes'
 
 export const inject = ['tools', 'workingDirectory']
 export const name = 'paper-reader-tools'
@@ -164,6 +164,30 @@ export function buildPaperTools() {
         },
       }, ['paper', 'items'],
       (args, cwd) => saveAiOutline(cwd, args.paper, args.items),
+    ),
+    define(
+      'paper_discussion_list',
+      '读取当前论文最近的 PDF 追问锚点（最新在前，最多30条，默认10条）：每条含 id、用户追问时选中的原文 quote、question、可能所在页 page 与 askedAt。总结 skill 用它选择讨论范围对应的原文高亮锚点；只读元数据，不读取主会话消息。',
+      {
+        paper: str('论文 key、标题或唯一匹配的标题片段'),
+        limit: int('可选：读取最近多少条，1–30，默认 10'),
+      }, ['paper'],
+      async (args, cwd) => listPdfQuestions(cwd, args.paper, { limit: args.limit }),
+    ),
+    define(
+      'paper_save_discussion_summary',
+      '每次调用都为本次讨论总结在当前论文的本文笔记目录新建一篇独立的新笔记，并在同一次调用自动把所选 PDF 追问的原文加入 AI 高亮队列（由右栏真实物化）。title 必填：根据本次范围的核心问题/结论取一个简短清晰的标题（建议 8–24 字、最多 40 字符，不要用“讨论总结”这类泛称）；返回的 note 是以该标题命名的新 .md，已存在同名标题时自动加数字后缀成为另一篇新笔记，绝不追加或覆盖旧笔记。anchors 省略时默认最近一次 PDF 追问；自定义范围传 paper_discussion_list 返回的对应 id 数组。工具返回 note、title、createdNew、anchors、highlights（accepted/alreadyHighlighted/rejected/omittedHighlightQuotes），不要谎称失败的高亮已成功。',
+      {
+        paper: str('论文 key、标题或唯一匹配的标题片段'),
+        title: str('为新笔记拟定的简短清晰标题（建议 8–24 字，最多 40 字符；基于本次范围的核心问题或结论，不用泛称）'),
+        content: str('完整、结构清晰、可独立阅读的 Markdown 讨论总结；适合 Markdown/KaTeX 新笔记'),
+        anchors: {
+          type: 'array',
+          description: '可选：本次总结范围对应的 PDF 追问锚点 id；省略则默认最近一次 PDF 追问',
+          items: str('paper_discussion_list 返回的锚点 id'),
+        },
+      }, ['paper', 'title', 'content'],
+      (args, cwd) => saveDiscussionSummary(cwd, args.paper, { title: args.title, content: args.content, anchors: args.anchors }),
     ),
     define(
       'paper_note_list',

@@ -4,7 +4,7 @@
  * outline page jumps, smart link cards and annotation management.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { usePageList } from '@embedpdf/react/runtime'
 import { useStage } from '@embedpdf/react/stage'
@@ -479,6 +479,8 @@ const selectionButton: React.CSSProperties = {
  * Floating selection strip. Mounted once in Stage overlay. “取消选区” only
  * clears the selection and never touches any stored annotation.
  */
+const MAX_ASK_HEIGHT = 200
+
 export function SelectionActions({ sessionId, paper, onSubmitAction, onNotice }) {
   const selection = useSelection()
   const annotation = useAnnotation()
@@ -487,6 +489,8 @@ export function SelectionActions({ sessionId, paper, onSubmitAction, onNotice })
   const [question, setQuestion] = useState('')
   const [working, setWorking] = useState(false)
   const inputRef = useRef(null)
+  const menuRef = useRef(null)
+  const [menuWidth, setMenuWidth] = useState(null)
 
   useEffect(() => {
     if (!hasSelection) {
@@ -497,6 +501,26 @@ export function SelectionActions({ sessionId, paper, onSubmitAction, onNotice })
   useEffect(() => {
     if (asking) inputRef.current?.focus()
   }, [asking])
+  // Remember the compact action strip's own natural width once it appears.
+  // Opening 追问 keeps that width instead of jumping to the right-pane width;
+  // only the textarea height grows.
+  useLayoutEffect(() => {
+    if (asking || !hasSelection) return
+    const el = menuRef.current
+    if (!el) return
+    const width = Math.round(el.getBoundingClientRect().width)
+    if (width > 0) setMenuWidth(previous => previous === width ? previous : width)
+  }, [asking, hasSelection])
+  // Grow the multiline composer with its content. At the cap it scrolls
+  // internally instead of covering the whole PDF.
+  useLayoutEffect(() => {
+    const el = inputRef.current
+    if (!asking || !el) return
+    el.style.height = 'auto'
+    const next = Math.min(Math.max(el.scrollHeight, 36), MAX_ASK_HEIGHT)
+    el.style.height = `${next}px`
+    el.style.overflowY = el.scrollHeight > MAX_ASK_HEIGHT ? 'auto' : 'hidden'
+  }, [asking, question])
 
   const readSelection = async () => {
     try {
@@ -521,6 +545,7 @@ export function SelectionActions({ sessionId, paper, onSubmitAction, onNotice })
   }
 
   const sendQuestion = async () => {
+    if (working) return
     const q = question.trim()
     if (!q) { inputRef.current?.focus(); return }
     const ok = await askAction('ask', { question: q })
@@ -553,10 +578,12 @@ export function SelectionActions({ sessionId, paper, onSubmitAction, onNotice })
   return (
     <SelectionMenu placement="top" gap={8}>
       <div
+        ref={menuRef}
         data-paper-reader-selection-menu=""
         onMouseDown={(event) => event.stopPropagation()}
         style={{
           display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', justifyContent: 'center',
+          width: menuWidth ? `${menuWidth}px` : 'max-content',
           maxWidth: 'min(440px, 92vw)', padding: '4px 5px', borderRadius: 9,
           border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-overlay)',
           boxShadow: '0 6px 20px rgba(0,0,0,.28)', boxSizing: 'border-box',
@@ -588,22 +615,25 @@ export function SelectionActions({ sessionId, paper, onSubmitAction, onNotice })
         <button type="button" data-paper-reader-action="cancel-selection" title="仅取消当前选区，不删除任何批注" style={selectionButton} disabled={working}
           onClick={() => { try { selection.clear() } catch {} setAsking(false) }}>取消选区</button>
         {asking && (
-          <input
+          <textarea
             ref={inputRef}
             data-paper-reader-ask-input=""
-            type="text"
+            rows={1}
             value={question}
-            placeholder="追问什么？Enter 发送"
+            disabled={working}
+            placeholder="追问什么？Enter 换行，Ctrl+Enter 发送"
             aria-label="对选中原文的追问"
             onChange={(event) => setQuestion(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'Enter') { event.preventDefault(); void sendQuestion() }
+              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void sendQuestion() }
               else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setAsking(false); setQuestion('') }
             }}
             style={{
-              font: 'inherit', fontSize: 12, lineHeight: '18px', padding: '3px 6px', width: 148,
-              borderRadius: 6, border: '1px solid var(--dsw-alias-border-l2)',
-              background: 'var(--dsw-alias-bg-base)', color: 'inherit', outline: 'none', boxSizing: 'border-box',
+              font: 'inherit', fontSize: 12.5, lineHeight: '19px', padding: '7px 9px',
+              flex: '0 0 100%', width: '100%', minWidth: 0, minHeight: 36, height: 36,
+              borderRadius: 7, border: '1px solid var(--dsw-alias-border-l2)',
+              background: 'var(--dsw-alias-bg-base)', color: 'inherit', outline: 'none',
+              boxSizing: 'border-box', resize: 'none', overflowY: 'hidden', whiteSpace: 'pre-wrap',
             }}
           />
         )}

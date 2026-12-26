@@ -185,12 +185,6 @@ export function Toolbar({
             style={buttonStyle(activeToolId === 'note')}
             onClick={() => activateTool('note')}
           >便签</button>
-          <button
-            type="button" data-paper-reader-action="notes" title="当前论文的单篇笔记"
-            aria-pressed={panel === 'notes'}
-            style={buttonStyle(panel === 'notes')}
-            onClick={() => onTogglePanel('notes')}
-          >笔记</button>
         </div>
 
         <div data-paper-reader-row="2" style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'nowrap', minWidth: 0, overflowX: 'auto', overflowY: 'hidden', padding: '2px 3px', margin: '-2px -3px', scrollbarWidth: 'thin', scrollbarColor: 'var(--dsw-alias-border-l2) transparent' }}>
@@ -217,11 +211,11 @@ export function Toolbar({
               ? '当前论文已存在《速读》笔记，不能再次生成；如需重做，请直接在文件管理器中删除 notes 目录下的速读.md'
               : (overviewPending
                 ? '速读正在生成，请稍候…'
-                : (!notesReady ? '正在检查当前论文是否已有《速读》…' : '让助手通读论文，把完整速读概览写入当前论文的《速读.md》'))}
+                : (!notesReady ? '正在检查当前论文是否已有《速读》…' : '生成速读：让助手通读论文，把完整速读概览写入当前论文的《速读.md》'))}
             style={actionStyle('overview', overviewUnavailable)}
             disabled={busy || overviewUnavailable}
             onClick={() => onAction('overview')}
-          >速读</button>
+          >生成速读</button>
           <Separator />
           <button
             type="button" data-paper-reader-action="auto-highlight" title="让助手挑选值得关注的原文原句；右栏会自动创建彩色高亮"
@@ -242,6 +236,12 @@ export function Toolbar({
             style={buttonStyle(panel === 'commonNotes')}
             onClick={() => onTogglePanel('commonNotes')}
           >公共笔记</button>
+          <button
+            type="button" data-paper-reader-action="notes" title="当前论文的单篇笔记"
+            aria-pressed={panel === 'notes'}
+            style={buttonStyle(panel === 'notes')}
+            onClick={() => onTogglePanel('notes')}
+          >本文笔记</button>
         </div>
       </div>
     </>

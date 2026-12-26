@@ -27,6 +27,7 @@ const CONTROL_OR_ILLEGAL = /[<>:"/\\|?*\u0000-\u001f\u007f]/g
 const MD_EXT = '.md'
 const OVERVIEW_TITLE = '速读'
 const OVERVIEW_FILE = `${OVERVIEW_TITLE}${MD_EXT}`
+const MAX_DISCUSSION_ITEMS = 80
 
 /** A user-visible failure carrying an HTTP-friendly status. */
 export class PaperReaderError extends Error {
@@ -89,6 +90,7 @@ export function paperPaths(cwd, key) {
   const annotations = path.join(stateDir, 'annotations.json')
   const highlights = path.join(stateDir, 'ai-highlights.json')
   const outline = path.join(stateDir, 'ai-outline.json')
+  const discussion = path.join(stateDir, 'discussions.json')
   return {
     key,
     pdf: path.join(ws.papers, `${key}.pdf`),
@@ -98,11 +100,13 @@ export function paperPaths(cwd, key) {
     annotations,
     highlights,
     outline,
+    discussion,
     // Friendly aliases for callers that use the *Path naming.
     cachePath: cache,
     annotationsPath: annotations,
     highlightsPath: highlights,
     outlinePath: outline,
+    discussionPath: discussion,
     notes: notesDir,
   }
 }
@@ -1356,6 +1360,208 @@ export async function readAiHighlights(cwd, paper) {
     return { version: 1, key, items: queue.items, updatedAt: queue.updatedAt || null }
   }
   return { version: 1, key, items: [], updatedAt: null }
+}
+
+async function readDiscussionUnlocked(p, key) {
+  const raw = await readJson(p.discussion, null)
+  return raw && raw.version === 1 && raw.key === key && Array.isArray(raw.items)
+    ? { version: 1, key, items: raw.items, updatedAt: raw.updatedAt || null }
+    : { version: 1, key, items: [], updatedAt: null }
+}
+
+/**
+ * Record the verbatim PDF passage behind a right-pane follow-up question.
+ * It is the default anchor for the 总结 skill and is what makes the later
+ * summary able to highlight the question's original passage automatically.
+ */
+export async function recordPdfQuestion(cwd, paper, input = {}) {
+  const key = await requirePaperKey(cwd, paper)
+  const cache = await ensureCache(cwd, key)
+  const p = await ensurePaperLayout(cwd, key)
+  const quote = normalizeQuote(input.text ?? input.quote).slice(0, 12000)
+  const question = normalizeQuote(input.question).slice(0, 4000)
+  if (!quote) fail('PDF 追问缺少选中的原文 text')
+  if (!question) fail('PDF 追问缺少 question')
+  const color = normalizeColor(input.color ?? 'yellow')
+  const lower = quote.toLowerCase()
+  const record = cache.pages.find(page => normalizeQuote(page.text).toLowerCase().includes(lower))
+  const item = {
+    id: randomBytes(8).toString('hex'),
+    quote,
+    question,
+    page: record?.page ?? null,
+    color,
+    askedAt: nowIso(),
+  }
+  return withQueueLock(p.discussion, async () => {
+    const state = await readDiscussionUnlocked(p, key)
+    state.items.push(item)
+    if (state.items.length > MAX_DISCUSSION_ITEMS) state.items = state.items.slice(-MAX_DISCUSSION_ITEMS)
+    state.updatedAt = item.askedAt
+    await writeAtomic(p.discussion, `${JSON.stringify(state, null, 2)}\n`)
+    return item
+  })
+}
+
+/** Roll back a just-recorded question when the Agent did not accept the action. */
+export async function removePdfQuestion(cwd, paper, id) {
+  const key = await requirePaperKey(cwd, paper)
+  const p = await ensurePaperLayout(cwd, key)
+  return withQueueLock(p.discussion, async () => {
+    const state = await readDiscussionUnlocked(p, key)
+    const before = state.items.length
+    state.items = state.items.filter(item => item.id !== id)
+    if (state.items.length === before) return { removed: false }
+    state.updatedAt = nowIso()
+    await writeAtomic(p.discussion, `${JSON.stringify(state, null, 2)}\n`)
+    return { removed: true }
+  })
+}
+
+/** Recent PDF follow-up anchors, newest first. Tool results stay token-bounded. */
+export async function listPdfQuestions(cwd, paper, options = {}) {
+  const key = await requirePaperKey(cwd, paper)
+  const p = await ensurePaperLayout(cwd, key)
+  const state = await readDiscussionUnlocked(p, key)
+  const rawLimit = Number(options?.limit)
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.round(rawLimit), 1), 30) : 10
+  return {
+    key,
+    total: state.items.length,
+    items: state.items.slice(-limit).reverse().map(item => ({
+      id: item.id,
+      page: item.page,
+      askedAt: item.askedAt,
+      question: [...item.question].slice(0, 500).join(''),
+      quote: [...item.quote].slice(0, 600).join(''),
+    })),
+  }
+}
+
+/**
+ * Turn a recorded passage into queueable exact quotes. Normal selections are
+ * one quote; overlong selections are split into balanced contiguous chunks
+ * (at most 420 chars each); very short selections expand to their surrounding
+ * sentence so the PDF engine has a searchable highlight target.
+ */
+function highlightQuotesForAnchor(cache, anchor) {
+  const quote = normalizeQuote(anchor.quote)
+  const chars = [...quote]
+  if (chars.length === 0) return []
+  if (chars.length > 420) {
+    const count = Math.ceil(chars.length / 420)
+    const base = Math.floor(chars.length / count)
+    const extra = chars.length % count
+    const chunks = []
+    let offset = 0
+    for (let index = 0; index < count; index++) {
+      const size = base + (index < extra ? 1 : 0)
+      const chunk = normalizeQuote(chars.slice(offset, offset + size).join(''))
+      if (chunk) chunks.push(chunk)
+      offset += size
+    }
+    return chunks
+  }
+  if (chars.length >= 8) return [quote]
+  // Short selections are expanded to a nearby original page excerpt. The
+  // stored anchor remains the user's exact selection; only highlight geometry
+  // needs a longer searchable target.
+  const lower = quote.toLowerCase()
+  for (const page of cache.pages) {
+    const original = normalizeQuote(page.text)
+    const at = original.toLowerCase().indexOf(lower)
+    if (at < 0) continue
+    const start = Math.max(0, at - 60)
+    const expanded = original.slice(start, start + 420).trim()
+    if ([...expanded].length >= 8) return [expanded]
+  }
+  return [quote]
+}
+
+async function highlightDiscussionAnchors(cwd, key, anchors) {
+  const cache = await ensureCache(cwd, key)
+  const queuedInputs = []
+  for (const anchor of anchors) {
+    for (const quote of highlightQuotesForAnchor(cache, anchor)) {
+      queuedInputs.push({
+        quote,
+        color: anchor.color || COLORS.yellow,
+        note: `PDF 追问原文（${anchor.id}）：${anchor.question}`.slice(0, 500),
+      })
+    }
+  }
+  const selectedInputs = queuedInputs.slice(0, 12)
+  if (selectedInputs.length === 0) {
+    return { accepted: [], rejected: [], alreadyHighlighted: [], pending: 0, omittedHighlightQuotes: 0, message: '没有找到可高亮的 PDF 追问锚点。' }
+  }
+  const result = await addAiHighlights(cwd, key, selectedInputs)
+  return {
+    ...result,
+    alreadyHighlighted: result.rejected.filter(item => /已有批注|已在 AI 高亮队列/.test(item.reason)),
+    omittedHighlightQuotes: Math.max(0, queuedInputs.length - selectedInputs.length),
+  }
+}
+
+/**
+ * Save a discussion summary as a brand-new paper note with a caller-chosen,
+ * concise title, and in the same invocation queue highlights for the source
+ * PDF question(s). Existing notes are never appended to or overwritten. The
+ * browser's AutoHighlightSync turns queued entries into real PDF marks.
+ */
+export async function saveDiscussionSummary(cwd, paper, input = {}) {
+  const key = await requirePaperKey(cwd, paper)
+  const p = await ensurePaperLayout(cwd, key)
+  const requestedTitle = typeof input.title === 'string' ? input.title.replace(/\s+/g, ' ').trim() : ''
+  if (!requestedTitle) fail('title 必须是为这篇新笔记拟定的简短清晰标题', 400, 'INVALID_TITLE')
+  if ([...requestedTitle].length > 40) fail('title 最多 40 个字符，请取一个更简短清晰的标题', 400, 'INVALID_TITLE')
+  const content = typeof input.content === 'string' ? input.content.replace(/\r\n?/g, '\n').trim() : ''
+  if (!content) fail('content 必须是非空的 Markdown 总结')
+  if (input.anchors !== undefined && !Array.isArray(input.anchors)) fail('anchors 必须是 PDF 追问 id 数组')
+  const requestedIds = [...new Set((input.anchors ?? []).map(id => String(id ?? '').trim()).filter(Boolean))]
+  if (requestedIds.length > 12) fail('anchors 一次最多 12 个 PDF 追问锚点')
+
+  const state = await readDiscussionUnlocked(p, key)
+  let anchors
+  if (requestedIds.length > 0) {
+    const byId = new Map(state.items.map(item => [item.id, item]))
+    const missing = requestedIds.filter(id => !byId.has(id))
+    if (missing.length > 0) fail(`找不到 PDF 追问锚点：${missing.join('、')}`, 404, 'QUESTION_ANCHOR_NOT_FOUND')
+    anchors = requestedIds.map(id => byId.get(id))
+  } else {
+    anchors = state.items.length > 0 ? [state.items[state.items.length - 1]] : []
+  }
+
+  // Serialize title selection + creation. A colliding title gets a numeric
+  // suffix as a separate new note; it never becomes an update of the old one.
+  const note = await withQueueLock(`${p.notesDir}:discussion-summaries`, async () => {
+    let title = requestedTitle
+    let suffix = 2
+    while (await findNoteByTitle(p.notesDir, title)) {
+      title = `${requestedTitle}（${suffix}）`
+      suffix += 1
+    }
+    return saveNote(cwd, key, { title, content })
+  })
+
+  const highlights = anchors.length > 0 ? await highlightDiscussionAnchors(cwd, key, anchors) : {
+    accepted: [],
+    rejected: [],
+    alreadyHighlighted: [],
+    pending: 0,
+    message: anchors.length === 0 ? '没有找到可高亮的 PDF 追问锚点；总结已保存。' : '',
+  }
+  return {
+    key,
+    note: note.note,
+    title: note.title,
+    chars: note.chars,
+    created: note.created,
+    updated: note.updated,
+    createdNew: true,
+    anchors: anchors.map(item => ({ id: item.id, page: item.page, askedAt: item.askedAt, question: item.question })),
+    highlights,
+    omittedHighlightQuotes: highlights.omittedHighlightQuotes ?? 0,
+  }
 }
 
 // Read-modify-write operations on one queue are serialized in this Host

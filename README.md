@@ -2,7 +2,7 @@
 
 面向 DeepSeek Harness 的本地优先论文阅读插件：在右侧栏直接打开真实 PDF，把选字批注、追问讨论、讨论总结、Markdown/KaTeX 笔记、AI 速读、AI 大纲与彩色高亮放在同一个工作区里。
 
-[![Version](https://img.shields.io/badge/version-0.1.1-blue.svg)](#打包安装方式) [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%5E0.3.0--rc.5-4f46e5.svg)](#打包安装方式) [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.1.1-blue.svg)](#打包安装方式) [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.3.0--rc.5-4f46e5.svg)](#打包安装方式) [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 ![悬浮笔记与 KaTeX 覆盖在 PDF 上方](docs/screenshots/floating-notes-katex.png)
 
@@ -44,7 +44,7 @@ local-dsh-paper-reader-0.1.1.tgz
 3. 打开 **DSH Desktop → 插件 → 添加插件**，选择解压出的 `package/` 目录并安装/启用。首次安装时 DSH 会按 `package.json` 从 npm 拉取运行依赖，需要联网；安装完成后，PDF 渲染、缓存、笔记、公式和批注均在本机工作。
 4. 重启 DSH（或重新载入插件），新建会话时选择 **论文精读** 预设，然后打开右侧栏的 PDF 页签。
 
-**环境要求**：DSH Desktop `^0.3.0-rc.5`（清单中的 `engines.dsh` 会由 DSH 校验）。当前 `0.1.1` 在 Windows 的真实 DSH Desktop `0.3.0-rc.5` 中完成验收；其他系统尚未单独验收。
+**环境要求**：DSH Desktop `>=0.3.0-rc.5`（清单中的 `engines.dsh` 会由 DSH 校验）。`0.1.1` 最初在 Windows 的真实 DSH Desktop `0.3.0-rc.5` 中完成验收；放宽版本范围后，已在 macOS 的真实 DSH Desktop `0.4.0-rc.1` 中复验安装、激活、右栏 PDF 渲染、暗色切换与笔记 Markdown/KaTeX。其他系统及更早的预发布版本尚未逐一验收。
 
 ### 从源码构建与打包
 
@@ -206,8 +206,9 @@ npm pack --pack-destination ../releases
 
 ### 验证记录与已知边界
 
-- 自动化：`npx tsc` 类型检查通过，`npm test` **45/45** 通过，覆盖 store/PDF 抽取缓存、笔记、批注、AI 队列 ack 串行与 tombstone、KaTeX/GFM、Host HTTP、18 个工具、单次生成、悬浮层布局、新工具栏标签/顺序、追问保持原操作条宽度、自动增高 textarea、`summarize` skill、锚点自动高亮、标题必填与每次新建不覆盖等；构建产物检查确认单个 lazy-CJS 模块内嵌 20 个 KaTeX WOFF2 字体。
+- 自动化：`npx tsc` 类型检查通过，`npm test` **46/46** 通过，覆盖 store/PDF 抽取缓存、笔记、批注、AI 队列 ack 串行与 tombstone、KaTeX/GFM、Host HTTP、18 个工具、单次生成、悬浮层布局、新工具栏标签/顺序、追问保持原操作条宽度、自动增高 textarea、`summarize` skill、锚点自动高亮、标题必填与每次新建不覆盖等；其中清单回归断言 `engines.dsh` 与锁文件一致为 `>=0.3.0-rc.5`。构建产物检查确认单个 lazy-CJS 模块内嵌 20 个 KaTeX WOFF2 字体。
 - 真实桌面（2026-12-26）：在 Windows DSH Desktop `0.3.0-rc.5` 实测选中原文后紧凑操作条截图宽度约 300px，点“追问”单行及四行草稿时宽度仍约 300px（仅高度随内容增长），不再横向跳到右栏约 950px 宽；`Ctrl+Enter` 真实入队。新预设会话中真实 DeepSeek 模型成功调用 `/summarize` 两次：第一次新建《循环为何限制并行与注意力的替代.md》（界面显示 1,322 字），第二次换重点新建《Transformer 架构排布与并行化代价.md》（1,797 字）；两篇标题均具体简短且各有独立正文，第二次前后第一篇文件 SHA-256 未变化，没有追加到旧文或生成固定《讨论总结.md》。首次总结自动入队原文高亮并物化为 `paper-reader-ai-*` 黄色批注，队列 `applied`、`annotations.json` 已回写；第二次识别原文已高亮，没有重复入队。历史真机还覆盖悬浮笔记/公式、手动批注与 AI 高亮删除/重做、暗色、内链卡、大纲跳页、真实模型速读/大纲等；文档截图来自当前实际界面。
-- 已知边界：不做 OCR、图像/图表理解或排版还原；扫描件只有占位文本。暗色为 PDF 成像反色，彩色插图会变色。相对本地图片不读取，远程图片是否加载取决于 DSH 页面 CSP 与网络。AI 输出质量取决于当前会话模型是否遵循预设与工具契约，插件不会代写或伪造模型结果。触屏拖拽、非 Windows 桌面和部分少见交互未单独验收。
+- 真实桌面兼容性复验（2026-12-28，macOS DSH Desktop `0.4.0-rc.1`）：原 `^0.3.0-rc.5` 被 DSH 以 `incompatible-version` 拒绝；仅将 `engines.dsh` 放宽为 `>=0.3.0-rc.5` 后，同一份 `0.1.1` 安装返回 `application: applied`，`include:paper-reader` 与 `include:preset-paper-reading` 均为 `active`。在真实右栏打开合成 3 页 PDF，PDFium 成功渲染并写出 `cache.json`；暗色/白纸切换正常；右栏“本文笔记”读取临时 Markdown 后，标题、列表、行内与块级 KaTeX 公式、GFM 表格均正常渲染。测试用论文、缓存、笔记随后已从工作区清除，未调用真实模型生成内容。
+- 已知边界：不做 OCR、图像/图表理解或排版还原；扫描件只有占位文本。暗色为 PDF 成像反色，彩色插图会变色。相对本地图片不读取，远程图片是否加载取决于 DSH 页面 CSP 与网络。AI 输出质量取决于当前会话模型是否遵循预设与工具契约，插件不会代写或伪造模型结果。触屏拖拽、Linux 等其它平台、更早的预发布版本和部分少见交互未逐一验收。
 
 本插件以 [MIT License](LICENSE) 开源。DeepSeek Harness、EmbedPDF、PDF.js、KaTeX 等名称和组件归各自权利人所有。

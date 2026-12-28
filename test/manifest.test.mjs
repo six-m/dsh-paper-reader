@@ -17,6 +17,13 @@ test('release version is 0.1.1 across manifest and lockfile', async () => {
   assert.equal(pkg.files.includes('node_modules'), false)
 })
 
+test('DSH engine range admits 0.3.0-rc.5 and newer runtimes', async () => {
+  const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'))
+  const lock = JSON.parse(await readFile(path.join(root, 'package-lock.json'), 'utf8'))
+  assert.equal(pkg.engines.dsh, '>=0.3.0-rc.5')
+  assert.equal(lock.packages[''].engines.dsh, pkg.engines.dsh)
+})
+
 test('Paper Reading preset supplies every required plugin config', async () => {
   const patch = await readFile(path.join(root, 'cordis.patch.yml'), 'utf8')
   assert.match(patch, /id: paper-reader\b[\s\S]*?name: '@local\/dsh-paper-reader'/)

@@ -14,7 +14,7 @@
     "katex"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.5"
+    "dsh": ">=0.3.0-rc.5"
   },
   "exports": {
     ".": "./index.js",

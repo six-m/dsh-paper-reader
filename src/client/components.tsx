@@ -3,6 +3,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useInteraction, useInteractionState } from '@embedpdf/react/interaction'
 import { Markdown } from './markdown.tsx'
+import {
+  PAPER_PAGE_SIZE, clampPaperPage, filterPapers, movePaperActive,
+  paperPageCount, paperPageItems, turnPaperPage,
+} from './paper-picker.js'
 
 export const NOTE_HEIGHT_KEY = 'paper-reader:note-panel-height:v1'
 
@@ -68,6 +72,11 @@ const TOOLBAR_CSS = `
   background: var(--dsw-alias-bg-overlay);
   color: var(--dsw-alias-label-primary);
 }
+[data-paper-reader-paper-picker] input::placeholder { color: var(--dsw-alias-label-secondary); opacity: .72; }
+[data-paper-reader-paper-picker] input:focus { border-color: var(--dsw-alias-brand-primary) !important; outline: none; }
+.paper-reader-paper-option[data-active="true"] { background: var(--dsw-alias-bg-layer-2) !important; }
+.paper-reader-paper-option:hover { background: var(--dsw-alias-bg-layer-2) !important; }
+.paper-reader-paper-option:focus-visible { outline: 1px dashed var(--dsw-alias-border-l2); outline-offset: -2px; }
 .paper-reader-note-row { font: inherit; color: inherit; }
 .paper-reader-note-row:hover { background: var(--dsw-alias-bg-layer-2) !important; }
 .paper-reader-note-row:focus-visible, .paper-reader-outline-row:focus-visible, .paper-reader-small-btn:focus-visible {
@@ -83,6 +92,347 @@ const Separator = () => (
 )
 
 /**
+ * Controlled searchable paper picker used in toolbar row 1. The trigger is a
+ * compact combobox in the title-bar flow; its popup is an absolute child of
+ * the toolbar (sibling of both scrolling rows), so it is never clipped by the
+ * rows' horizontal overflow and can float above the PDF viewer.
+ */
+function usePaperPicker({ papers, selectedKey, onSelectPaper }) {
+  const pickerId = React.useId().replace(/[^a-zA-Z0-9_-]/g, '')
+  const listboxId = `paper-picker-list-${pickerId}`
+  const optionId = index => `paper-picker-option-${pickerId}-${index}`
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [page, setPage] = useState(0)
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [position, setPosition] = useState({ top: 0, left: 8, width: 360 })
+  const triggerRef = useRef(null)
+  const popupRef = useRef(null)
+  const inputRef = useRef(null)
+  const optionRefs = useRef(new Map())
+  const wheelRef = useRef({ delta: 0, last: 0, direction: 0 })
+
+  const filtered = React.useMemo(() => filterPapers(papers, query), [papers, query])
+  const total = filtered.length
+  const pageCount = paperPageCount(total)
+  const safePage = clampPaperPage(page, total)
+  const pageItems = paperPageItems(filtered, safePage)
+  const selectedPaper = (papers || []).find(paper => paper.key === selectedKey)
+  const paperLabel = paper => paper.error
+    ? `${paper.key}（读取失败）`
+    : `${paper.title || paper.key}${paper.scannedSuspect ? ' · 疑似扫描' : ''}`
+  const selectedLabel = selectedPaper ? paperLabel(selectedPaper) : (papers.length ? '选择论文…' : '还没有论文')
+
+  const placePopup = useCallback(() => {
+    const trigger = triggerRef.current
+    const toolbar = trigger?.closest('[data-paper-reader-toolbar]')
+    if (!trigger || !toolbar) return
+    const triggerRect = trigger.getBoundingClientRect()
+    const toolbarRect = toolbar.getBoundingClientRect()
+    const width = Math.max(200, Math.min(440, Math.floor(toolbarRect.width - 16)))
+    const maxLeft = Math.max(8, toolbarRect.width - width - 8)
+    const left = Math.max(8, Math.min(triggerRect.left - toolbarRect.left, maxLeft))
+    setPosition(current => {
+      const next = { top: Math.max(0, Math.round(toolbarRect.bottom - toolbarRect.top + 2)), left: Math.round(left), width: Math.round(width) }
+      return current.top === next.top && current.left === next.left && current.width === next.width ? current : next
+    })
+  }, [])
+
+  const closePicker = useCallback((restoreFocus = false) => {
+    wheelRef.current = { delta: 0, last: 0, direction: 0 }
+    setOpen(false)
+    if (restoreFocus) window.requestAnimationFrame(() => triggerRef.current?.focus())
+  }, [])
+
+  const openPicker = useCallback((seed = '') => {
+    const selected = (papers || []).findIndex(paper => paper.key === selectedKey)
+    const initialIndex = seed ? 0 : (selected >= 0 ? selected : 0)
+    setQuery(seed)
+    // Reopening on a paper from a later page should reveal the page holding
+    // the current selection, not an unhighlighted first page.
+    setPage(Math.floor(initialIndex / PAPER_PAGE_SIZE))
+    setActiveIndex(initialIndex)
+    setOpen(true)
+  }, [papers, selectedKey])
+
+  // Keep the floating list below both toolbar rows and within the right dock.
+  React.useLayoutEffect(() => {
+    if (!open) return undefined
+    placePopup()
+    const frame = window.requestAnimationFrame(() => {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+    })
+    const toolbar = triggerRef.current?.closest('[data-paper-reader-toolbar]')
+    const observer = typeof ResizeObserver !== 'undefined' && toolbar ? new ResizeObserver(placePopup) : null
+    if (toolbar && observer) observer.observe(toolbar)
+    window.addEventListener('resize', placePopup)
+    return () => {
+      window.cancelAnimationFrame(frame)
+      observer?.disconnect()
+      window.removeEventListener('resize', placePopup)
+    }
+  }, [open, placePopup])
+
+  // Click/focus outside closes the popup. Pointerdown keeps trigger clicks
+  // working (they are inside triggerRef); focusin closes when Tab exits.
+  useEffect(() => {
+    if (!open) return undefined
+    const onPointerDown = event => {
+      if (triggerRef.current?.contains(event.target) || popupRef.current?.contains(event.target)) return
+      closePicker(false)
+    }
+    const onFocusIn = event => {
+      if (triggerRef.current?.contains(event.target) || popupRef.current?.contains(event.target)) return
+      closePicker(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('focusin', onFocusIn, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('focusin', onFocusIn, true)
+    }
+  }, [open, closePicker])
+
+  // A background refresh can shorten the result set while the list is open.
+  useEffect(() => {
+    if (!open) return
+    const nextPage = clampPaperPage(page, total)
+    if (nextPage !== page) setPage(nextPage)
+    if (total === 0) {
+      if (activeIndex !== -1) setActiveIndex(-1)
+    } else if (activeIndex < 0 || activeIndex >= total) {
+      setActiveIndex(nextPage * PAPER_PAGE_SIZE)
+    }
+  }, [open, total, page, activeIndex])
+
+  useEffect(() => {
+    if (!open || activeIndex < 0) return
+    optionRefs.current.get(activeIndex)?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, activeIndex, safePage])
+
+  const choose = paper => {
+    if (!paper) return
+    onSelectPaper(paper.key)
+    closePicker(true)
+  }
+
+  const goToPage = target => {
+    if (target === null || target === undefined || target === safePage) return
+    setPage(target)
+    setActiveIndex(target * PAPER_PAGE_SIZE)
+    wheelRef.current = { delta: 0, last: 0, direction: 0 }
+  }
+
+  const onSearchKeyDown = event => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closePicker(true)
+      return
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      choose(filtered[activeIndex])
+      return
+    }
+    if (!['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const next = movePaperActive(activeIndex, event.key, total, safePage)
+    setActiveIndex(next.index)
+    setPage(next.page)
+  }
+
+  const onTriggerKeyDown = event => {
+    if (!open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault()
+      openPicker('')
+      return
+    }
+    if (!open && event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault()
+      openPicker(event.key)
+    }
+  }
+
+  // One wheel/trackpad gesture turns one page. Accumulating small deltas keeps
+  // high-resolution trackpads from skipping several pages at once.
+  const onPopupWheel = event => {
+    if (total <= PAPER_PAGE_SIZE) return
+    const unit = event.deltaMode === 1 ? 32 : (event.deltaMode === 2 ? PAPER_PAGE_SIZE * 32 : 1)
+    const delta = event.deltaY * unit
+    if (!delta) return
+    const direction = Math.sign(delta)
+    const wheel = wheelRef.current
+    if (direction !== wheel.direction) {
+      wheel.delta = 0
+      wheel.direction = direction
+    }
+    wheel.delta += delta
+    const now = Date.now()
+    if (Math.abs(wheel.delta) < 40 || now - wheel.last < 180) return
+    wheel.delta = 0
+    wheel.last = now
+    goToPage(turnPaperPage(safePage, direction, total))
+  }
+
+  const trigger = (
+    <button
+      ref={triggerRef}
+      type="button"
+      data-paper-reader-action="paper-select"
+      role="combobox"
+      aria-label="选择论文"
+      aria-haspopup="listbox"
+      aria-expanded={open}
+      aria-controls={open ? listboxId : undefined}
+      title="选择论文：点击后可键入标题或 key 搜索，使用滚轮、上下键或翻页按钮浏览"
+      disabled={papers.length === 0}
+      style={buttonStyle(open, {
+        flex: '1 1 120px', minWidth: 0, width: 0, justifyContent: 'space-between',
+        gap: 6, padding: '2px 6px', textAlign: 'left', cursor: papers.length ? 'pointer' : 'default',
+      })}
+      onClick={() => { if (open) closePicker(false); else openPicker('') }}
+      onKeyDown={onTriggerKeyDown}
+    >
+      <span data-paper-reader-selected-title="" style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{selectedLabel}</span>
+      <span aria-hidden="true" style={{ flex: 'none', fontSize: 10, opacity: 0.72 }}>{open ? '▴' : '▾'}</span>
+    </button>
+  )
+
+  const popup = open ? (
+    <div
+      ref={popupRef}
+      data-paper-reader-paper-picker=""
+      onWheel={onPopupWheel}
+      style={{
+        position: 'absolute', top: position.top, left: position.left, width: position.width, zIndex: 90,
+        display: 'flex', flexDirection: 'column', gap: 0, padding: 6, boxSizing: 'border-box',
+        borderRadius: 10, border: '1px solid var(--dsw-alias-border-l2)',
+        // bg-overlay can be a translucent light scrim in dark DSH themes; the
+        // solid raised surface keeps white text legible in both themes.
+        background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
+        boxShadow: '0 10px 30px rgba(0,0,0,.34)', fontSize: 12,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 5 }}>
+        <span aria-hidden="true" style={{ flex: 'none', width: 18, textAlign: 'center', opacity: 0.62, fontSize: 13 }}>⌕</span>
+        <input
+          ref={inputRef}
+          data-paper-reader-paper-search=""
+          type="text"
+          role="combobox"
+          aria-label="搜索论文"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls={listboxId}
+          aria-activedescendant={total > 0 && activeIndex >= 0 ? optionId(activeIndex) : undefined}
+          value={query}
+          onChange={event => { setQuery(event.target.value); setPage(0); setActiveIndex(0) }}
+          onKeyDown={onSearchKeyDown}
+          placeholder={`键入标题或 key 搜索（共 ${papers.length} 篇）…`}
+          autoComplete="off"
+          spellCheck={false}
+          style={{
+            flex: '1 1 auto', minWidth: 0, height: 28, boxSizing: 'border-box', padding: '3px 8px',
+            borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
+            font: 'inherit', fontSize: 12,
+          }}
+        />
+        {query ? (
+          <button
+            type="button"
+            data-paper-reader-action="paper-search-clear"
+            title="清空搜索"
+            aria-label="清空搜索"
+            style={buttonStyle(false, { padding: '2px 6px', fontSize: 11 })}
+            onClick={() => { setQuery(''); setPage(0); setActiveIndex(0); inputRef.current?.focus() }}
+          >清空</button>
+        ) : null}
+      </div>
+      <div
+        id={listboxId}
+        role="listbox"
+        aria-label="论文列表"
+        style={{ display: 'flex', flexDirection: 'column', gap: 1, minHeight: total ? undefined : 58 }}
+      >
+        {total === 0 ? (
+          <div role="status" data-paper-reader-paper-empty="" style={{ padding: '10px 8px', textAlign: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: 1.6 }}>
+            没有匹配的论文<br /><span style={{ opacity: 0.74 }}>换个关键词，或清空搜索查看全部 {papers.length} 篇</span>
+          </div>
+        ) : pageItems.map((paper, offset) => {
+          const index = safePage * PAPER_PAGE_SIZE + offset
+          const active = index === activeIndex
+          const selected = paper.key === selectedKey
+          const label = paperLabel(paper)
+          return (
+            <button
+              key={paper.key}
+              ref={node => { if (node) optionRefs.current.set(index, node); else optionRefs.current.delete(index) }}
+              id={optionId(index)}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              tabIndex={-1}
+              data-paper-reader-paper-option={paper.key}
+              data-active={active ? 'true' : 'false'}
+              className="paper-reader-paper-option"
+              title={label}
+              onMouseEnter={() => setActiveIndex(index)}
+              onMouseDown={event => event.preventDefault()}
+              onClick={() => choose(paper)}
+              style={{
+                ...BTN, width: '100%', justifyContent: 'space-between', gap: 8, padding: '5px 8px',
+                border: '1px solid transparent', background: active ? 'var(--dsw-alias-bg-layer-2)' : 'transparent',
+                borderRadius: 5, fontWeight: selected ? 650 : 450, textAlign: 'left', minHeight: 30,
+              }}
+            >
+              <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{label}</span>
+              {selected ? <span aria-hidden="true" style={{ flex: 'none', color: 'var(--dsw-alias-brand-primary)', fontSize: 11 }}>✓</span> : null}
+            </button>
+          )
+        })}
+      </div>
+      <div
+        data-paper-reader-paper-pagination=""
+        style={{
+          display: 'flex', alignItems: 'center', gap: 4, marginTop: 6, paddingTop: 6,
+          borderTop: '1px solid var(--dsw-alias-border-l1)',
+        }}
+      >
+        <button
+          type="button"
+          data-paper-reader-action="paper-page-prev"
+          title="上一页（PageUp，或向上滚动）"
+          aria-label="上一页论文"
+          disabled={safePage <= 0}
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => goToPage(turnPaperPage(safePage, -1, total))}
+          style={buttonStyle(false, { padding: '2px 6px', fontSize: 11, opacity: safePage > 0 ? 1 : 0.38, cursor: safePage > 0 ? 'pointer' : 'default' })}
+        >▲ 上一页</button>
+        <span
+          data-paper-reader-page-status=""
+          aria-live="polite"
+          style={{ flex: '1 1 auto', minWidth: 0, textAlign: 'center', fontSize: 11, opacity: 0.78, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
+        >第 {safePage + 1} / {pageCount} 页 · {total} 篇</span>
+        <button
+          type="button"
+          data-paper-reader-action="paper-page-next"
+          title="下一页（PageDown，或向下滚动）"
+          aria-label="下一页论文"
+          disabled={safePage >= pageCount - 1}
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => goToPage(turnPaperPage(safePage, 1, total))}
+          style={buttonStyle(false, { padding: '2px 6px', fontSize: 11, opacity: safePage < pageCount - 1 ? 1 : 0.38, cursor: safePage < pageCount - 1 ? 'pointer' : 'default' })}
+        >下一页 ▼</button>
+      </div>
+    </div>
+  ) : null
+
+  return { trigger, popup }
+}
+
+/**
  * Fixed two-row toolbar. Every label is constant through open/close/busy and
  * only genuinely active controls get the brand border.
  */
@@ -95,6 +445,7 @@ export function Toolbar({
   const { activeToolId } = useInteractionState()
   const interaction = useInteraction()
   const [keyboardNav, setKeyboardNav] = useState(false)
+  const paperPicker = usePaperPicker({ papers, selectedKey, onSelectPaper })
 
   useEffect(() => {
     const onKeyDown = (event) => { if (event.key === 'Tab') setKeyboardNav(true) }
@@ -130,36 +481,12 @@ export function Toolbar({
         data-keyboard-nav={keyboardNav ? 'true' : 'false'}
         style={{
           display: 'flex', flexDirection: 'column', gap: 4, flexShrink: 0,
-          padding: '6px 8px 2px', boxSizing: 'border-box', minWidth: 0,
+          padding: '6px 8px 2px', boxSizing: 'border-box', minWidth: 0, position: 'relative', zIndex: 20,
           containerType: 'inline-size',
         }}
       >
         <div data-paper-reader-row="1" style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'nowrap', minWidth: 0, overflowX: 'auto', overflowY: 'hidden', padding: '2px 3px', margin: '-2px -3px', scrollbarWidth: 'thin', scrollbarColor: 'var(--dsw-alias-border-l2) transparent' }}>
-          <select
-            data-paper-reader-action="paper-select"
-            aria-label="选择论文"
-            title="选择论文"
-            value={selectedKey || ''}
-            onChange={(event) => onSelectPaper(event.target.value)}
-            style={{
-              ...BTN,
-              flex: '1 1 120px',
-              minWidth: 0,
-              width: 0,
-              display: 'block',
-              padding: '2px 5px',
-              lineHeight: '18px',
-              textOverflow: 'ellipsis',
-              overflow: 'hidden',
-            }}
-          >
-            {papers.length === 0 && <option value="">还没有论文</option>}
-            {papers.map(paper => (
-              <option key={paper.key} value={paper.key}>
-                {paper.error ? `${paper.key}（读取失败）` : `${paper.title || paper.key}${paper.scannedSuspect ? ' · 疑似扫描' : ''}`}
-              </option>
-            ))}
-          </select>
+          {paperPicker.trigger}
           <button
             type="button" data-paper-reader-action="refresh" title="刷新论文列表与当前 PDF"
             style={buttonStyle(false, { opacity: refreshing ? 0.58 : 1 })}
@@ -244,6 +571,7 @@ export function Toolbar({
           >本文笔记</button>
         </div>
       </div>
+      {paperPicker.popup}
     </>
   )
 }
